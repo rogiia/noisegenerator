@@ -1,5 +1,7 @@
+#include "miniaudio.h"
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,8 @@ typedef DWORD FOURCC;
 
 typedef FOURCC CKID;
 typedef DWORD CKSIZE;
+
+#define FILENAME "audio.wav"
 
 typedef struct {
 	CKID ckID; // Chunk type identifier
@@ -51,6 +55,12 @@ typedef struct {
 	double pink[7];
 	double brown;
 } NoiseFilterState;
+
+typedef struct {
+	NoiseFilterState* filterStates;
+	int channels;
+	double scale;
+} PlaybackState;
 
 // A FOURCC is represented as a sequence of one to four ASCII alphanumeric characters, padded
 // on the right with blank characters (ASCII character value 32) as required, with no embedded
@@ -198,6 +208,13 @@ static uint32_t rng_next(void) {
 	return x;
 }
 
+static void rng_seed(void) {
+	rng_state = (uint32_t)time(NULL) ^ (uint32_t)clock();
+	if (rng_state == 0) {
+		rng_state = 0x9e3779b9u;
+	}
+}
+
 static void filter_init(NoiseFilterState* st, NoiseType type) {
 	memset(st, 0, sizeof(*st));
 	st->type = type;
@@ -234,11 +251,6 @@ bool create_noise_w(BYTE* buffer, size_t numFrames, int channels, int bytesPerSa
 		return false;
 	}
 
-	rng_state = (uint32_t)time(NULL) ^ (uint32_t)clock();
-	if (rng_state == 0) {
-		rng_state = 0x9e3779b9u;
-	}
-
 	NoiseFilterState* states = calloc((size_t)channels, sizeof(*states));
 	if (states == NULL) {
 		return false;
@@ -267,7 +279,7 @@ bool create_noise_w(BYTE* buffer, size_t numFrames, int channels, int bytesPerSa
 }
 
 static void print_usage(void) {
-	printf("Usage: noisegenerator -s <SECONDS> [-t <white|pink|brown>]\n");
+	printf("Usage: noisegenerator [-s <SECONDS>] [-t <white|pink|brown>]\n");
 }
 
 static bool parse_noise_type(const char* str, NoiseType* out) {
@@ -292,6 +304,169 @@ static bool parse_seconds(const char* str, long* out) {
 	}
 	*out = v;
 	return true;
+}
+
+int create_wav_file(const int channels, const int bitsPerSample, const DWORD sampleRate,
+	long seconds, const int vol_perc, NoiseType noise_type) {
+	const int bytesPerSample = bitsPerSample / 8;
+	const int blockAlign = channels * bytesPerSample;
+	const uint64_t riffOverhead = 4ULL + 8ULL + 16ULL + 8ULL + 1ULL;
+	const uint64_t maxDataBytes = (uint64_t)UINT32_MAX - riffOverhead;
+	const uint64_t bytesPerSecond = (uint64_t)sampleRate * (uint64_t)blockAlign;
+	if ((uint64_t)seconds > maxDataBytes / bytesPerSecond) {
+		fprintf(stderr, "Error: requested duration is too large for a WAV file\n");
+		return 1;
+	}
+
+	uint64_t frames = (uint64_t)seconds * (uint64_t)sampleRate;
+	uint64_t dataBytes64 = frames * (uint64_t)blockAlign;
+	if (dataBytes64 > SIZE_MAX) {
+		fprintf(stderr, "Error: requested duration is too large\n");
+		return 1;
+	}
+	size_t dataBytes = (size_t)dataBytes64;
+
+	WaveFormatConfig config = { .commonFields = { .wFormatTag = WAVE_FORMAT_PCM,
+									.wChannels = channels,
+									.dwSamplesPerSec = sampleRate,
+									.dwAvgBytesPerSec = sampleRate * blockAlign,
+									.wBlockAlign = blockAlign },
+		.formatSpecificFields = { .pcm = { .wBitsPerSample = bitsPerSample } } };
+
+	BYTE* data = malloc(dataBytes > 0 ? dataBytes : 1);
+	if (data == NULL) {
+		perror("cannot allocate memory for audio data");
+		return 2;
+	}
+	if (!create_noise_w(data, (size_t)frames, channels, bytesPerSample, vol_perc, noise_type)) {
+		fprintf(stderr, "Error: could not create noise data\n");
+		free(data);
+		return 2;
+	}
+
+	CK riffChunk;
+	if (!build_riff_wave_chunk(config, data, dataBytes, &riffChunk)) {
+		perror("cannot build RIFF WAVE chunk");
+		free(data);
+		return 2;
+	}
+
+	FILE* fd = fopen(FILENAME, "wb");
+	if (fd == NULL) {
+		perror("Error opening file");
+		free(riffChunk.ckData);
+		free(data);
+		return 3;
+	}
+
+	size_t expected = 8 + (size_t)riffChunk.ckSize + (riffChunk.ckSize % 2);
+	size_t written = 0;
+	bool ok = write_chunk_to_file(riffChunk, fd, &written);
+	if (!ok || written != expected) {
+		perror("could not write complete chunk");
+		fclose(fd);
+		remove(FILENAME);
+		free(riffChunk.ckData);
+		free(data);
+		return 2;
+	}
+
+	free(riffChunk.ckData);
+	free(data);
+	if (fclose(fd) != 0) {
+		perror("could not close file");
+		remove(FILENAME);
+		return 2;
+	}
+	return 0;
+}
+
+static volatile sig_atomic_t g_stop_requested = 0;
+
+static void handle_signal(int sig) {
+	(void)sig;
+	g_stop_requested = 1;
+}
+
+static void data_callback(ma_device* device, void* out, const void* in, ma_uint32 frames) {
+	(void)in;
+	PlaybackState* ps = (PlaybackState*)device->pUserData;
+	float* dst = (float*)out;
+
+	for (ma_uint32 i = 0; i < frames; i++) {
+		for (int c = 0; c < ps->channels; c++) {
+			double white = ((double)(rng_next() & 0xFFFF) / 32768.0) - 1.0;
+			double shaped = filter_sample(&ps->filterStates[c], white);
+			double scaled = shaped * ps->scale;
+			if (scaled > 1.0) {
+				scaled = 1.0;
+			} else if (scaled < -1.0) {
+				scaled = -1.0;
+			}
+			dst[i * (ma_uint32)ps->channels + (ma_uint32)c] = (float)scaled;
+		}
+	}
+}
+
+int play_noise(
+	const int channels, const DWORD sampleRate, const int vol_perc, NoiseType noise_type) {
+	if (channels <= 0 || vol_perc < 0 || vol_perc > 100) {
+		return 1;
+	}
+
+	PlaybackState state;
+	state.channels = channels;
+	state.scale = vol_perc / 100.0;
+	state.filterStates = calloc((size_t)channels, sizeof(*state.filterStates));
+	if (state.filterStates == NULL) {
+		fprintf(stderr, "Error: cannot allocate memory for filter state\n");
+		return 2;
+	}
+	for (int c = 0; c < channels; c++) {
+		filter_init(&state.filterStates[c], noise_type);
+	}
+
+	ma_device_config deviceConfig = ma_device_config_init(ma_device_type_playback);
+	deviceConfig.playback.format = ma_format_f32;
+	deviceConfig.playback.channels = (ma_uint32)channels;
+	deviceConfig.sampleRate = sampleRate;
+	deviceConfig.dataCallback = data_callback;
+	deviceConfig.pUserData = &state;
+
+	ma_device device;
+	ma_result result = ma_device_init(NULL, &deviceConfig, &device);
+	if (result != MA_SUCCESS) {
+		fprintf(stderr, "Error: failed to initialize audio device: %s\n",
+			ma_result_description(result));
+		free(state.filterStates);
+		return 2;
+	}
+
+	result = ma_device_start(&device);
+	if (result != MA_SUCCESS) {
+		fprintf(stderr, "Error: failed to start audio device: %s\n", ma_result_description(result));
+		ma_device_uninit(&device);
+		free(state.filterStates);
+		return 2;
+	}
+
+	const char* name = noise_type == NOISE_PINK ? "pink"
+		: noise_type == NOISE_BROWN				? "brown"
+												: "white";
+	printf("Playing %s noise. Press Ctrl+C to stop.\n", name);
+	fflush(stdout);
+
+	signal(SIGINT, handle_signal);
+	signal(SIGTERM, handle_signal);
+
+	while (!g_stop_requested) {
+		struct timespec ts = { 0, 100 * 1000 * 1000 };
+		nanosleep(&ts, NULL);
+	}
+
+	ma_device_uninit(&device);
+	free(state.filterStates);
+	return 0;
 }
 
 int main(int argc, char** argv) {
@@ -327,86 +502,18 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 	}
-	if (!have_seconds) {
-		print_usage();
-		return 1;
-	}
 
 	const int channels = 1;
 	const int bitsPerSample = 16;
-	const int bytesPerSample = bitsPerSample / 8;
 	const DWORD sampleRate = 44100;
-	const int blockAlign = channels * bytesPerSample;
 	const int volume_perc = 10;
 
-	const uint64_t riffOverhead = 4ULL + 8ULL + 16ULL + 8ULL + 1ULL;
-	const uint64_t maxDataBytes = (uint64_t)UINT32_MAX - riffOverhead;
-	const uint64_t bytesPerSecond = (uint64_t)sampleRate * (uint64_t)blockAlign;
-	if ((uint64_t)seconds > maxDataBytes / bytesPerSecond) {
-		fprintf(stderr, "Error: requested duration is too large for a WAV file\n");
-		return 1;
+	rng_seed();
+
+	if (have_seconds) {
+		return create_wav_file(
+			channels, bitsPerSample, sampleRate, seconds, volume_perc, noise_type);
 	}
 
-	uint64_t frames = (uint64_t)seconds * (uint64_t)sampleRate;
-	uint64_t dataBytes64 = frames * (uint64_t)blockAlign;
-	if (dataBytes64 > SIZE_MAX) {
-		fprintf(stderr, "Error: requested duration is too large\n");
-		return 1;
-	}
-	size_t dataBytes = (size_t)dataBytes64;
-
-	WaveFormatConfig config = { .commonFields = { .wFormatTag = WAVE_FORMAT_PCM,
-									.wChannels = channels,
-									.dwSamplesPerSec = sampleRate,
-									.dwAvgBytesPerSec = sampleRate * blockAlign,
-									.wBlockAlign = blockAlign },
-		.formatSpecificFields = { .pcm = { .wBitsPerSample = bitsPerSample } } };
-
-	BYTE* data = malloc(dataBytes > 0 ? dataBytes : 1);
-	if (data == NULL) {
-		perror("cannot allocate memory for audio data");
-		return 2;
-	}
-	if (!create_noise_w(data, (size_t)frames, channels, bytesPerSample, volume_perc, noise_type)) {
-		fprintf(stderr, "Error: could not create noise data\n");
-		free(data);
-		return 2;
-	}
-
-	CK riffChunk;
-	if (!build_riff_wave_chunk(config, data, dataBytes, &riffChunk)) {
-		perror("cannot build RIFF WAVE chunk");
-		free(data);
-		return 2;
-	}
-
-	FILE* fd = fopen("audio.wav", "wb");
-	if (fd == NULL) {
-		perror("Error opening file");
-		free(riffChunk.ckData);
-		free(data);
-		return 3;
-	}
-
-	size_t expected = 8 + (size_t)riffChunk.ckSize + (riffChunk.ckSize % 2);
-	size_t written = 0;
-	bool ok = write_chunk_to_file(riffChunk, fd, &written);
-	if (!ok || written != expected) {
-		perror("could not write complete chunk");
-		fclose(fd);
-		remove("audio.wav");
-		free(riffChunk.ckData);
-		free(data);
-		return 2;
-	}
-
-	free(riffChunk.ckData);
-	free(data);
-	if (fclose(fd) != 0) {
-		perror("could not close file");
-		remove("audio.wav");
-		return 2;
-	}
-
-	return 0;
+	return play_noise(channels, sampleRate, volume_perc, noise_type);
 }
